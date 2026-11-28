@@ -130,3 +130,47 @@ dialog .row{display:flex;align-items:center;gap:8px;margin-top:12px}
 .help table{border-collapse:collapse;margin:8px 0}
 .help td{padding:3px 10px 3px 0}
 #pages.t-draw .handle{pointer-events:none}
+/* Formulaires */
+.formlayer{position:absolute;inset:0;pointer-events:none}
+.fw{position:absolute;pointer-events:auto;box-sizing:border-box;border:none;margin:0;padding:0 2px;background:rgba(191,219,254,.45);font-family:Arial,Helvetica,sans-serif;outline:none;resize:none;border-radius:0;line-height:1.15;overflow:hidden}
+.fw:hover{background:rgba(147,197,253,.55)}
+.fw:focus{background:rgba(219,234,254,.9);box-shadow:0 0 0 1.5px #2563eb}
+.fw:disabled{background:transparent;color:inherit}
+.fw-check{display:flex;align-items:center;justify-content:center;cursor:pointer;line-height:1;padding:0}
+.fw-check.radio{border-radius:50%}
+select.fw{padding:0}
+#pages.t-draw .fw,#pages.t-text .fw{pointer-events:none}
+/* ---------- Téléphone / tablette ---------- */
+.mob{display:none}
+#scrim{display:none}
+@media (pointer:coarse){ .handle{width:18px;height:18px} .thumb .tact{opacity:1} }
+@media (max-width: 860px){
+  .mob{display:inline-block}
+  #topbar{gap:6px;padding:0 6px;padding-top:env(safe-area-inset-top);height:calc(44px + env(safe-area-inset-top))}
+  #topbar .lbl,#btnSaveAs,#fileLabel,#btnFit,#zoomLabel{display:none}
+  .brand{font-size:14px}
+  #topbar button{padding:5px 8px}
+  #pageLabel{font-size:12px}
+  #toolbar{top:calc(44px + env(safe-area-inset-top));overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  #toolbar::-webkit-scrollbar{display:none}
+  #toolbar button{min-width:58px;flex:none}
+  #toolbar hr{flex:none}
+  #main{top:calc(96px + env(safe-area-inset-top))}
+  #sidebar{position:fixed;top:calc(96px + env(safe-area-inset-top));bottom:0;left:0;z-index:30;transform:translateX(-105%);transition:transform .2s;box-shadow:4px 0 18px rgba(0,0,0,.25)}
+  body.show-pages #sidebar{transform:none}
+  #props{position:fixed;left:0;right:0;bottom:0;width:auto;max-height:52vh;z-index:30;border-left:none;border-top:1px solid var(--line);border-radius:14px 14px 0 0;transform:translateY(105%);transition:transform .2s;box-shadow:0 -6px 22px rgba(0,0,0,.25);padding-bottom:env(safe-area-inset-bottom)}
+  body.show-props #props{transform:none}
+  #propsClose{position:absolute;top:8px;right:10px;padding:2px 9px}
+  body.show-pages #scrim,body.show-props #scrim{display:block;position:fixed;inset:0;z-index:25;background:rgba(0,0,0,.25)}
+  #pages{padding:12px 0 80px;gap:12px}
+  .welcome-card{padding:28px 22px;margin:0 14px}
+  dialog{max-width:96vw;padding:14px}
+  #sigPad{width:100%;height:auto;aspect-ratio:560/200}
+  dialog .row{flex-wrap:wrap}
+}
+/* Défilement tactile : en mode sélection on fait défiler la page, en mode dessin on dessine */
+.page .overlay{touch-action:pan-x pan-y}
+#pages.t-draw .page .overlay,#pages.t-text .page .overlay{touch-action:none}
+.obj,.handle,.fw-check{touch-action:none}
+@media (max-width: 860px){ #pageLabel{display:none} }
+@media (max-width: 480px){ .brand{display:none} #btnZoomOut,#btnZoomIn{padding:5px 7px} #topbar .group{gap:2px} }

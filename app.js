@@ -4,7 +4,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./lib/pdf.worker.min.mjs', imp
 const STD_FONTS_URL = new URL('./lib/standard_fonts/', import.meta.url).href;
 
 const { PDFDocument, StandardFonts, rgb, degrees, pushGraphicsState, popGraphicsState,
-        concatTransformationMatrix, BlendMode, LineCapStyle } = window.PDFLib;
+        concatTransformationMatrix, BlendMode, LineCapStyle, PDFName, PDFDict, PDFRef, PDFArray,
+        PDFTextField, PDFCheckBox, PDFRadioGroup, PDFDropdown, PDFOptionList, PDFObjectCopier } = window.PDFLib;
 
 /* ------------------------------------------------------------------ état */
 const S = {
@@ -16,6 +17,8 @@ const S = {
   editing: null,        // id zone de texte en cours d'édition
   current: 0,           // index page courante
   fileName: '', fileHandle: null, dirty: false,
+  forms: {},            // src -> {nomDuChamp: valeur} (seulement les champs modifiés)
+  flatten: false,       // aplatir le formulaire à l'enregistrement
 };
 const IMAGES = {};      // imgId -> {dataUrl, bytes, mime, w, h}
 let hist = [], hi = -1, clipboard = null;
@@ -70,6 +73,7 @@ const whichOf = (o) => (o.bold ? 'b' : '') + (o.italic ? 'i' : '') || 'r';
 function faceOf(o) {
   if (FAMILIES[o.font]) {
     const fam = FAMILIES[o.font]; const w = whichOf(o);
+    if (fam.pdf && !fam.faces[w]) return faceOf({ ...o, font: fam.fallback && fam.fallback !== o.font ? fam.fallback : 'helv' }); // style absent du PDF
     const rec = fam.loaded[w] || (!fam.faces[w] && fam.loaded.r);
     if (rec) return rec;
     return faceOf({ ...o, font: fam.fallback || 'helv' }); // pas encore chargée
@@ -110,12 +114,16 @@ async function loadFace(famId, w) {
   const ff = new FontFace(cssName, bytes); await ff.load(); document.fonts.add(ff);
   const ctx = document.createElement('canvas').getContext('2d'); ctx.font = `100px "${cssName}"`;
   const m = ctx.measureText('Hg');
-  const rec = { key: famId + ':' + w, pdf, charset: new Set(pdf.getCharacterSet()), css: `"${cssName}", ${FONT_CSS.helv}`, weight: 400, style: 'normal', asc: (m.fontBoundingBoxAscent || 90) / 100, desc: (m.fontBoundingBoxDescent || 21) / 100, bytes, subset: tag !== 'OTTO' };
+  const rec = { key: famId + ':' + w, pdf, charset: new Set(pdf.getCharacterSet()), css: `"${cssName}", ${FONT_CSS.helv}`, weight: 400, style: 'normal', asc: (m.fontBoundingBoxAscent || 90) / 100, desc: (m.fontBoundingBoxDescent || 21) / 100, bytes, subset: tag !== 'OTTO' && !fam.pdf };
   fam.loaded[w] = rec; return rec;
 }
 async function ensureFont(o) {
   if (!FAMILIES[o.font]) return true;
-  try { await loadFace(o.font, whichOf(o)); return true; }
+  try {
+    await loadFace(o.font, whichOf(o));
+    const fb = FAMILIES[o.font].fallback; if (FAMILIES[fb]) { try { await loadFace(fb, whichOf(o)); } catch (e) { } }
+    return true;
+  }
   catch (e) { console.warn(e); toast('⚠ ' + e.message + ' : police standard utilisée à la place.', 5000); o.font = FAMILIES[o.font].fallback || 'helv'; return false; }
 }
 async function loadFontFiles(files) {
@@ -136,7 +144,7 @@ function matchFamily(pdfFontName) {
   let base = (pdfFontName || '').replace(/^[A-Z]{6}\+/, '').split(/[-,]/)[0];
   base = base.replace(/(PSMT|PS|MT|Bold|Italic|Oblique|Regular|Roman)+$/g, '');
   const n = normName(base); if (n.length < 3) return null;
-  const fams = Object.values(FAMILIES);
+  const fams = Object.values(FAMILIES).filter(f => !f.pdf);
   let f = fams.find(f => normName(f.name) === n);
   if (!f) f = fams.find(f => { const fn = normName(f.name); return fn.length >= 4 && (n.startsWith(fn) || fn.startsWith(n)); });
   return f ? f.id : null;
@@ -153,7 +161,22 @@ function sanitize(text, face) {
   }
   return out;
 }
-const textW = (s, o) => { const f = faceOf(o); return f.pdf.widthOfTextAtSize(sanitize(s, f), o.size); };
+// Police de secours pour les lettres absentes d'une police (ex. police du PDF incomplète)
+function fallbackFace(o) { const fam = FAMILIES[o.font]; if (!fam) return null; const fb = fam.fallback && fam.fallback !== o.font ? fam.fallback : 'helv'; const f = faceOf({ ...o, font: fb }); return f.key === faceOf(o).key ? null : f; }
+function runs(text, o) {
+  const prim = faceOf(o), fb = fallbackFace(o);
+  if (!fb) return [{ t: text, face: prim }];
+  const out = [];
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    const face = prim.charset.has(cp) || (!fb.charset.has(cp) && CHAR_MAP[ch] === undefined) ? prim : fb;
+    const last = out[out.length - 1];
+    if (last && last.face === face) last.t += ch; else out.push({ t: ch, face });
+  }
+  return out;
+}
+function missingChars(o) { const prim = faceOf(o); if (!FAMILIES[o.font]) return ''; return [...new Set([...(o.text || '')].filter(ch => ch.trim() && !prim.charset.has(ch.codePointAt(0))))].join(''); }
+const textW = (s, o) => runs(s, o).reduce((w, r) => w + r.face.pdf.widthOfTextAtSize(sanitize(r.t, r.face), o.size), 0);
 
 // Découpe en lignes avec les métriques exactes de la police PDF (= rendu exporté)
 function layoutText(o) {
@@ -232,7 +255,7 @@ function setDirty(v = true) { S.dirty = v; updateTitle(); }
 function updateTitle() { $('#fileLabel').textContent = S.fileName ? (S.dirty ? '● ' : '') + S.fileName : ''; document.title = (S.dirty ? '● ' : '') + (S.fileName || 'PlumePDF') + ' — PlumePDF'; }
 
 /* ------------------------------------------------------------------ historique */
-function snapshot() { return JSON.stringify({ pages: S.pages.map(p => ({ ...p })) }); }
+function snapshot() { return JSON.stringify({ pages: S.pages.map(p => ({ ...p })), forms: S.forms }); }
 function commit() {
   hist = hist.slice(0, hi + 1); hist.push(snapshot());
   if (hist.length > 120) hist.shift(); hi = hist.length - 1;
@@ -240,7 +263,7 @@ function commit() {
 }
 function resetHistory() { hist = [snapshot()]; hi = 0; updateUndoBtns(); }
 function restore(i) {
-  hi = i; const st = JSON.parse(hist[i]); S.pages = st.pages;
+  hi = i; const st = JSON.parse(hist[i]); S.pages = st.pages; S.forms = st.forms || {};
   S.sel = null; S.editing = null; textCache.clear(); buildView(true); setDirty(); updateUndoBtns(); renderProps();
 }
 const undo = () => { if (S.editing) finishEdit(); if (hi > 0) restore(hi - 1); };
@@ -249,7 +272,7 @@ function updateUndoBtns() { $('#btnUndo').disabled = hi <= 0; $('#btnRedo').disa
 
 /* ------------------------------------------------------------------ chargement */
 async function loadPdf(bytes, name) {
-  const task = pdfjsLib.getDocument({ data: bytes.slice(), standardFontDataUrl: STD_FONTS_URL, isEvalSupported: false });
+  const task = pdfjsLib.getDocument({ data: bytes.slice(), standardFontDataUrl: STD_FONTS_URL, isEvalSupported: false, fontExtraProperties: true });
   task.onPassword = (cb, reason) => { const p = prompt(reason === 2 ? 'Mot de passe incorrect, réessaie :' : `« ${name} » est protégé. Mot de passe :`); if (p === null) task.destroy(); else cb(p); };
   const pdf = await task.promise;
   const src = S.sources.length;
@@ -265,11 +288,11 @@ async function loadPdf(bytes, name) {
 }
 async function openBytes(bytes, name, handle = null) {
   try {
-    S.sources = []; S.pages = []; textCache.clear(); canvasCache.clear(); thumbCache.clear();
+    S.sources = []; S.pages = []; S.forms = {}; S.flatten = false; textCache.clear(); canvasCache.clear(); thumbCache.clear(); annCache.clear(); for (const k of Object.keys(FAMILIES)) if (k.startsWith('pdf:')) delete FAMILIES[k]; for (const k of Object.keys(PDF_FONT_FAM)) delete PDF_FONT_FAM[k];
     S.pages = await loadPdf(bytes, name);
-    S.fileName = name; S.fileHandle = handle; S.sel = null; S.editing = null; S.current = 0;
+    S.fileName = name; S.fileHandle = handle; S.sel = null; S.editing = null; S.current = 0; S.hasForms = false;
     $('#welcome').classList.add('hidden');
-    ['#btnSave', '#btnSaveAs', '#btnBlank', '#btnInsertPdf'].forEach(s => $(s).disabled = false);
+    ['#btnSave', '#btnSaveAs', '#btnBlank', '#btnInsertPdf', '#btnShare'].forEach(s => $(s).disabled = false);
     fitWidth(true); resetHistory(); setDirty(false); renderProps();
     $('#viewer').scrollTop = 0;
   } catch (e) { console.error(e); toast('Impossible d’ouvrir ce fichier : ' + e.message, 5000); }
@@ -383,11 +406,32 @@ function fontInfo(page, fontName, family) {
   const clean = name.replace(/^[A-Z]{6}\+/, '');
   if (/bold|black|heavy/i.test(clean) && !/semibold|demibold/i.test(clean)) bold = true;
   if (/italic|oblique/i.test(clean)) italic = true;
+  if (/times|garamond|georgia|cambria|serif|book|minion|palatino|baskerville/i.test(clean) && !/sans/i.test(clean)) serif = true;
+  if (/courier|mono|consol/i.test(clean)) mono = true;
   let font = mono ? 'cour' : serif ? 'times' : 'helv';
   if (/^(helvetica|arial)/i.test(clean)) font = 'helv';
   else if (/^times/i.test(clean)) font = 'times';
   else if (/^courier/i.test(clean)) font = 'cour';
   return { font, bold, italic, pdfName: clean };
+}
+// Polices intégrées au PDF (récupérées via pdf.js) : une famille par nom, avec ses variantes gras/italique
+const PDF_FONT_FAM = {}; // "src:fontName" -> id famille
+async function registerPdfFonts(pg) {
+  if (pg.src == null) return;
+  const raw = await getRaw(pg); const page = raw.page;
+  for (const n of new Set(raw.items.map(i => i.fontName))) {
+    const key = pg.src + ':' + n; if (PDF_FONT_FAM[key] !== undefined) continue;
+    PDF_FONT_FAM[key] = null;
+    let f; try { if (!page.commonObjs.has(n)) continue; f = page.commonObjs.get(n); } catch (e) { continue; }
+    if (!f?.data || f.isType3Font) continue;
+    let fk; try { fk = fontkit.create(f.data); if (!fk.characterSet?.length) continue; } catch (e) { continue; }
+    const fi = fontInfo(page, n, 'sans-serif');
+    const famName = fk.familyName || fi.pdfName.split(/[-,]/)[0] || 'Police du PDF';
+    const id = 'pdf:' + pg.src + ':' + normName(famName);
+    const fam = FAMILIES[id] || (FAMILIES[id] = { id, name: famName, pdf: true, faces: {}, loaded: {} });
+    const w = whichOf(fi); if (!fam.faces[w]) fam.faces[w] = { bytes: new Uint8Array(f.data), style: w };
+    PDF_FONT_FAM[key] = id;
+  }
 }
 // Cherche la police du PDF parmi celles du PC (ou chargées) ; renvoie l'id de famille ou la police standard la plus proche
 async function resolveFont(fi) {
@@ -432,11 +476,18 @@ async function convertBlock(pi, block, lines, startEditing = true) {
   const { page } = await getText(pg);
   const first = lines[0];
   const fi = fontInfo(page, first.fontName, first.family);
-  const resolved = await resolveFont(fi);
-  const fontMsg = !fi.pdfName ? '' : FAMILIES[resolved] ? `Police reconnue : ${FAMILIES[resolved].name}`
-    : LOCAL_STATE === 'denied' ? `Police « ${fi.pdfName} » : accès aux polices du PC refusé → ${fontLabel(resolved)}`
-    : LOCAL_STATE === 'unsupported' ? `Police « ${fi.pdfName} » : ce navigateur ne lit pas les polices du PC (utilise Chrome ou Edge) → ${fontLabel(resolved)}`
-    : /^(helvetica|arial|times|courier)/i.test(fi.pdfName) ? '' : `Police « ${fi.pdfName} » absente de ce PC → ${fontLabel(resolved)} (tu peux charger le fichier de police dans le panneau)`;
+  const local = await resolveFont(fi);
+  await registerPdfFonts(pg);
+  const pdfFam = PDF_FONT_FAM[pg.src + ':' + first.fontName];
+  let resolved = local;
+  if (pdfFam && S.fontPref !== 'local') {
+    FAMILIES[pdfFam].fallback = local;
+    try { await loadFace(pdfFam, whichOf(fi)); if (FAMILIES[local]) await loadFace(local, whichOf(fi)).catch(() => { }); resolved = pdfFam; } catch (e) { console.warn(e); }
+  }
+  const fontMsg = FAMILIES[resolved]?.pdf ? `Police d’origine conservée : ${FAMILIES[resolved].name}` + (FAMILIES[local] ? '' : ` (lettres absentes du PDF → ${fontLabel(local)})`)
+    : !fi.pdfName ? '' : FAMILIES[resolved] ? `Police reconnue sur l’appareil : ${FAMILIES[resolved].name}`
+    : LOCAL_STATE === 'denied' ? `Police « ${fi.pdfName} » : accès aux polices de l’appareil refusé → ${fontLabel(resolved)}`
+    : /^(helvetica|arial|times|courier)/i.test(fi.pdfName) ? '' : `Police « ${fi.pdfName} » non disponible → ${fontLabel(resolved)}`;
   if (fontMsg) toast(fontMsg, 4500);
   const cr = coverRectOf(lines);
   const col = sampleColors(pg, cr);
@@ -481,7 +532,7 @@ function buildView(keepScroll = false) {
     ov.addEventListener('pointerdown', (e) => onPointerDown(e, pi));
     ov.addEventListener('dblclick', (e) => onDblClick(e, pi));
     el.appendChild(ov); pagesEl.appendChild(el); pageIO.observe(el);
-    renderOverlay(pi);
+    renderOverlay(pi); buildFormLayer(pi, el);
   });
   buildThumbs();
   if (keepScroll) viewer.scrollTop = ratio * viewer.scrollHeight;
@@ -506,7 +557,7 @@ async function renderPageCanvas(pi) {
   const vp = page.getViewport({ scale: S.zoom * DPR, rotation: totalRot(pg) });
   canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
   el.querySelector('canvas')?.remove(); el.insertBefore(canvas, el.firstChild);
-  entry.task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
+  entry.task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp, annotationMode: pdfjsLib.AnnotationMode.ENABLE_FORMS });
   let ok = true;
   try { await entry.task.promise; } catch (e) { ok = false; if (e.name !== 'RenderingCancelledException') console.error(e); }
   entry.task = null; entry.done = ok;
@@ -528,7 +579,7 @@ function buildThumbs() {
     const t = document.createElement('div'); t.className = 'thumb' + (pi === S.current ? ' current' : ''); t.dataset.pi = pi; t.draggable = true;
     t.innerHTML = `<div class="tcanvas" style="width:${w * sc + 4}px;height:${h * sc + 4}px"></div><div class="tnum">${pi + 1}</div>
       <div class="tact"><button data-a="rl" title="Pivoter à gauche">⟲</button><button data-a="rr" title="Pivoter à droite">⟳</button><button data-a="del" title="Supprimer la page">🗑</button></div>`;
-    t.querySelector('.tcanvas').addEventListener('click', () => scrollToPage(pi));
+    t.querySelector('.tcanvas').addEventListener('click', () => { scrollToPage(pi); document.body.classList.remove('show-pages'); });
     t.querySelector('[data-a=rl]').onclick = () => rotatePage(pi, -90);
     t.querySelector('[data-a=rr]').onclick = () => rotatePage(pi, 90);
     t.querySelector('[data-a=del]').onclick = () => deletePage(pi);
@@ -654,8 +705,8 @@ function objEl(o) {
   const b = bbox(o);
   if (o.type === 'text') {
     place(el, b.x, b.y, b.w, b.h);
-    const fc = faceOf(o);
-    Object.assign(el.style, { fontFamily: fc.css, fontSize: o.size * z + 'px', lineHeight: o.lh * o.size * z + 'px', color: o.color, fontWeight: fc.weight, fontStyle: fc.style, fontSynthesis: 'none', textAlign: o.align, padding: o.pad * z + 'px', background: o.bg || 'transparent', boxShadow: o.border ? `inset 0 0 0 ${o.borderW * z}px ${o.border}` : 'none' });
+    const fc = faceOf(o); const fbf = fallbackFace(o);
+    Object.assign(el.style, { fontFamily: fbf ? fc.css.split(',')[0] + ', ' + fbf.css : fc.css, fontSize: o.size * z + 'px', lineHeight: o.lh * o.size * z + 'px', color: o.color, fontWeight: fc.weight, fontStyle: fc.style, fontSynthesis: 'none', textAlign: o.align, padding: o.pad * z + 'px', background: o.bg || 'transparent', boxShadow: o.border ? `inset 0 0 0 ${o.borderW * z}px ${o.border}` : 'none' });
     if (S.editing === o.id) {
       el.classList.add('editing'); el.style.height = 'auto'; el.style.minHeight = b.h * z + 'px';
       const ed = document.createElement('div'); ed.className = 'editor';
@@ -756,13 +807,14 @@ function onPointerDown(e, pi) {
   const handleEl = e.target.closest('.handle'); const objNode = e.target.closest('.obj');
   if (S.editing) { const edObj = e.target.closest('.obj.editing'); if (!edObj) finishEdit(); else return; }
   if (pi !== S.current) { S.current = pi; updatePageLabel(); }
-  e.preventDefault();
   if (handleEl && !DRAW_TOOLS.includes(S.tool)) {
+    e.preventDefault();
     const o = pg.objects.find(o => o.id === S.sel); if (!o) return;
     drag = { mode: 'resize', pi, h: handleEl.dataset.h, start: pt, orig: clone(o), o, ob: bbox(o) };
   } else if (objNode && !DRAW_TOOLS.includes(S.tool)) {
     const o = pg.objects.find(o => o.id === objNode.dataset.id); if (!o) return;
     if (S.tool === 'text' && o.type === 'text') { startEdit(o.id); return; }
+    e.preventDefault();
     const now = Date.now(); const quick = lastClick.id === o.id && now - lastClick.t < 450; lastClick = { id: o.id, t: now };
     drag = { mode: 'move', pi, start: pt, orig: clone(o), o, moved: false, wasSel: S.sel === o.id, quick };
     S.sel = o.id;
@@ -771,6 +823,7 @@ function onPointerDown(e, pi) {
     if (S.sel) { S.sel = null; renderAllOverlays(); renderProps(); }
     return;
   } else {
+    e.preventDefault();
     S.sel = null;
     drag = { mode: 'create', pi, start: pt, cur: pt, tool: S.tool, points: [[pt.x, pt.y]] };
     if (S.tool !== 'text') renderAllOverlays();
@@ -937,6 +990,12 @@ function renderProps() {
     box.innerHTML = `<h4>${TOOL_NAMES[S.tool] || ''}</h4><div class="tip">${S.tool === 'edittext'
       ? 'Les blocs de texte du PDF sont entourés de pointillés.<br><br><b>Clic</b> : modifier le bloc<br><b>Alt+clic</b> : une seule ligne<br><b>Clic droit</b> : supprimer le bloc<br><br>Le bloc devient une zone de texte libre : tu peux la déplacer, l’élargir, changer la police, ou la supprimer avec Suppr.'
       : S.pages.length ? 'Clique sur un objet pour le sélectionner et voir ses réglages ici.<br><br>Glisse pour déplacer, tire les poignées pour redimensionner.' : 'Ouvre un PDF pour commencer.'}</div>`;
+    if (S.hasForms && S.pages.length) {
+      const d = document.createElement('div'); d.innerHTML = `<h4 style="margin-top:18px">Formulaire</h4><div class="tip">Ce PDF contient des champs à remplir (en bleu). <b>Tab</b> passe au champ suivant.</div>
+        <label class="prow" style="margin-top:10px"><input type="checkbox" id="flattenCb" ${S.flatten ? 'checked' : ''}> Aplatir à l’enregistrement</label>
+        <div class="tip">Coché : les réponses deviennent du texte figé (plus modifiables, s’affichent partout). Décoché : le PDF reste remplissable.</div>`;
+      box.appendChild(d); d.querySelector('#flattenCb').onchange = (e) => { S.flatten = e.target.checked; };
+    }
     return;
   }
   const h = document.createElement('h4'); h.textContent = title; box.appendChild(h);
@@ -958,15 +1017,20 @@ function renderProps() {
   if (type === 'text') {
     const sel = document.createElement('select');
     for (const k of Object.keys(FONT_CSS)) sel.add(new Option(FONT_LABEL[k], k));
-    const fams = Object.values(FAMILIES).sort((a, b) => a.name.localeCompare(b.name));
-    if (fams.length) { const g = document.createElement('optgroup'); g.label = 'Polices du PC / chargées'; fams.forEach(f => g.appendChild(new Option(f.name, f.id))); sel.appendChild(g); }
+    const all = Object.values(FAMILIES).sort((a, b) => a.name.localeCompare(b.name));
+    const pdfF = all.filter(f => f.pdf), devF = all.filter(f => !f.pdf);
+    if (pdfF.length) { const g = document.createElement('optgroup'); g.label = '★ Police d’origine (intégrée au PDF)'; pdfF.forEach(f => g.appendChild(new Option('★ ' + f.name + ' (d’origine)', f.id))); sel.insertBefore(g, sel.firstChild); }
+    if (devF.length) { const g = document.createElement('optgroup'); g.label = 'Polices de l’appareil / chargées'; devF.forEach(f => g.appendChild(new Option(f.name, f.id))); sel.appendChild(g); }
     sel.value = target.font;
-    sel.onchange = async () => { const v = sel.value; const tmp = { ...target, font: v }; if (await ensureFont(tmp)) apply(o => o.font = tmp.font); renderProps(); };
+    sel.onchange = async () => { const v = sel.value; const tmp = { ...target, font: v }; if (FAMILIES[v]?.pdf && !FAMILIES[v].fallback) FAMILIES[v].fallback = matchFamily(FAMILIES[v].name) || 'helv'; if (await ensureFont(tmp)) apply(o => o.font = tmp.font); renderProps(); };
     row('Police', sel);
     const fb = document.createElement('div'); fb.className = 'seg';
-    if (LOCAL_STATE !== 'ok') { const b = document.createElement('button'); b.textContent = '🖥 Polices du PC'; b.title = 'Autoriser l’appli à lire les polices installées (Chrome/Edge)'; b.onclick = async () => { const ok = await loadLocalFonts(); toast(ok ? `${Object.keys(FAMILIES).length} polices disponibles` : LOCAL_STATE === 'unsupported' ? 'Ce navigateur ne permet pas de lire les polices du PC : utilise Chrome ou Edge.' : 'Accès refusé. Autorise « Polices » dans les paramètres du site (cadenas à gauche de l’adresse).', 5000); renderProps(); }; fb.appendChild(b); }
+    if (LOCAL_STATE !== 'ok' && window.queryLocalFonts) { const b = document.createElement('button'); b.textContent = '🖥 Polices du PC'; b.title = 'Autoriser l’appli à lire les polices installées (Chrome/Edge)'; b.onclick = async () => { const ok = await loadLocalFonts(); toast(ok ? `${Object.keys(FAMILIES).length} polices disponibles` : LOCAL_STATE === 'unsupported' ? 'Ce navigateur ne permet pas de lire les polices du PC : utilise Chrome ou Edge.' : 'Accès refusé. Autorise « Polices » dans les paramètres du site (cadenas à gauche de l’adresse).', 5000); renderProps(); }; fb.appendChild(b); }
     const ub = document.createElement('button'); ub.textContent = '📂 Fichier .ttf'; ub.title = 'Charger un fichier de police (.ttf ou .otf)'; ub.onclick = () => { $('#fontInput').onchange = async (e) => { const id = await loadFontFiles([...e.target.files]); e.target.value = ''; if (id) { const tmp = { ...target, font: id }; if (await ensureFont(tmp)) apply(o => o.font = tmp.font); toast('Police chargée : ' + FAMILIES[id].name); } renderProps(); }; $('#fontInput').click(); }; fb.appendChild(ub);
     row('', fb);
+    if (f) { const miss = missingChars(target); if (miss) { const w = document.createElement('div'); w.className = 'tip'; const fbId = FAMILIES[target.font]?.fallback || 'helv'; const same = FAMILIES[fbId] && normName(FAMILIES[fbId].name) === normName(FAMILIES[target.font].name);
+        w.innerHTML = same ? `Lettres absentes du PDF (<b>${miss.replace(/[<&]/g, '')}</b>) complétées avec ${FAMILIES[fbId].name} installée sur l’appareil : rendu identique.`
+          : `Caractères absents de la police d’origine : <b>${miss.replace(/[<&]/g, '')}</b><br>→ affichés en ${fontLabel(fbId)}. Pour un rendu 100 % homogène, choisis une police de l’appareil ou charge son fichier .ttf.`; box.appendChild(w); } }
     const st = document.createElement('div'); st.className = 'seg'; st.append(toggle('bold', '<b>G</b>', 'Gras'), toggle('italic', '<i>I</i>', 'Italique'));
     row('Taille', num('size', 4, 200, 0.5), st);
     row('Couleur', ...color('color'));
@@ -1039,7 +1103,7 @@ function openSignature() {
   const dlg = $('#sigDialog'), pad = $('#sigPad'), ctx = pad.getContext('2d');
   pad.width = 560 * DPR; pad.height = 200 * DPR; ctx.scale(DPR, DPR); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   let drawing = false, last = null, has = false;
-  const P = (e) => { const r = pad.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const P = (e) => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * 560 / r.width, (e.clientY - r.top) * 200 / r.height]; };
   pad.onpointerdown = (e) => { drawing = true; last = P(e); pad.setPointerCapture(e.pointerId); };
   pad.onpointermove = (e) => { if (!drawing) return; const p = P(e); ctx.strokeStyle = $('#sigColor').value; ctx.lineWidth = 2.6; ctx.beginPath(); ctx.moveTo(...last); ctx.lineTo(...p); ctx.stroke(); last = p; has = true; };
   pad.onpointerup = () => drawing = false;
@@ -1063,22 +1127,181 @@ function trimCanvas(c) {
   o.getContext('2d').drawImage(c, x1 - m, y1 - m, w, h, 0, 0, w, h); return o.toDataURL('image/png');
 }
 
+
+/* ------------------------------------------------------------------ formulaires (CERFA…) */
+const annCache = new Map();
+async function getWidgets(pg) {
+  if (pg.src == null) return [];
+  const key = `${pg.src}:${pg.idx}`;
+  if (!annCache.has(key)) {
+    annCache.set(key, (async () => {
+      const page = await S.sources[pg.src].pdf.getPage(pg.idx + 1);
+      const anns = await page.getAnnotations({ intent: 'display' });
+      return anns.filter(a => a.annotationType === 20 && a.fieldType && !a.hidden && !a.pushButton && a.fieldName);
+    })());
+  }
+  return annCache.get(key);
+}
+function initialValue(a) {
+  if (a.fieldType === 'Btn') return a.fieldValue && a.fieldValue !== 'Off' ? String(a.fieldValue) : 'Off';
+  if (a.fieldType === 'Ch') return Array.isArray(a.fieldValue) ? (a.fieldValue[0] ?? '') : (a.fieldValue ?? '');
+  return a.fieldValue ?? '';
+}
+function formVal(src, a) { const v = S.forms[src]?.[a.fieldName]; return v !== undefined ? v : initialValue(a); }
+const onValue = (a) => a.checkBox ? a.exportValue : a.buttonValue;
+let formCommitT = 0;
+function setFormVal(src, name, v, from) {
+  (S.forms[src] || (S.forms[src] = {}))[name] = v;
+  document.querySelectorAll(`.fw[data-src="${src}"]`).forEach(el => { if (el.dataset.name === name && el !== from) el._sync?.(); });
+  setDirty(); clearTimeout(formCommitT); formCommitT = setTimeout(commit, 500);
+}
+function widgetRect(pg, a) {
+  const V = vpTransform(pg.view, totalRot(pg)).t; const r = a.rect;
+  const p1 = [V[0] * r[0] + V[2] * r[1] + V[4], V[1] * r[0] + V[3] * r[1] + V[5]];
+  const p2 = [V[0] * r[2] + V[2] * r[3] + V[4], V[1] * r[2] + V[3] * r[3] + V[5]];
+  return { x: Math.min(p1[0], p2[0]), y: Math.min(p1[1], p2[1]), w: Math.abs(p2[0] - p1[0]), h: Math.abs(p2[1] - p1[1]) };
+}
+function autoSize(a, r) { const fs = a.defaultAppearanceData?.fontSize; if (a.multiLine) return fs > 0 && fs <= 16 ? fs : 10; if (fs > 0 && fs <= r.h) return fs; return Math.max(6, Math.min(r.h * 0.68, 13)); }
+async function buildFormLayer(pi, el) {
+  const pg = S.pages[pi]; if (pg.src == null) return;
+  const ws = await getWidgets(pg); if (!ws.length || !el.isConnected) return;
+  const layer = document.createElement('div'); layer.className = 'formlayer'; el.appendChild(layer);
+  const z = S.zoom, src = pg.src;
+  for (const a of ws) {
+    const r = widgetRect(pg, a); let node;
+    const col = a.defaultAppearanceData?.fontColor; const color = col ? `rgb(${col[0]},${col[1]},${col[2]})` : '#000';
+    if (a.fieldType === 'Tx') {
+      node = document.createElement(a.multiLine ? 'textarea' : 'input');
+      const fs = autoSize(a, r);
+      node.style.fontSize = fs * z + 'px'; node.style.color = color;
+      node.style.textAlign = ['left', 'center', 'right'][a.textAlignment || 0];
+      if (a.maxLen > 0) node.maxLength = a.maxLen;
+      if (a.comb && a.maxLen > 0) {
+        const cell = r.w / a.maxLen; const cw = 0.6 * fs;
+        Object.assign(node.style, { fontFamily: FONT_CSS.cour, letterSpacing: (cell - cw) * z + 'px', paddingLeft: (cell - cw) / 2 * z + 'px', textAlign: 'left' });
+      }
+      node._sync = () => { node.value = formVal(src, a); };
+      node.addEventListener('input', () => setFormVal(src, a.fieldName, node.value, node));
+    } else if (a.fieldType === 'Btn') {
+      node = document.createElement('button'); node.type = 'button'; node.className = 'fw-check' + (a.radioButton ? ' radio' : '');
+      node.style.fontSize = Math.min(r.w, r.h) * 0.8 * z + 'px'; node.style.color = color;
+      node._sync = () => { const on = formVal(src, a) === onValue(a); node.textContent = on ? (a.radioButton ? '●' : '✔') : ''; node.setAttribute('aria-pressed', on); };
+      node.addEventListener('click', () => {
+        const on = formVal(src, a) === onValue(a);
+        setFormVal(src, a.fieldName, on ? 'Off' : onValue(a), node); node._sync();
+      });
+    } else if (a.fieldType === 'Ch') {
+      node = document.createElement('select');
+      node.style.fontSize = autoSize(a, r) * z + 'px';
+      if (a.combo) node.add(new Option('', ''));
+      for (const o of a.options || []) node.add(new Option(o.displayValue ?? o.exportValue, o.exportValue ?? o.displayValue));
+      if (!a.combo) node.size = Math.max(2, Math.round(r.h / 14));
+      node._sync = () => { node.value = formVal(src, a); };
+      node.addEventListener('change', () => setFormVal(src, a.fieldName, node.value, node));
+    } else continue;
+    node.classList.add('fw'); node.dataset.src = src; node.dataset.name = a.fieldName;
+    node.title = a.alternativeText || a.fieldName;
+    if (a.readOnly) node.disabled = true;
+    place(node, r.x, r.y, r.w, r.h);
+    node._sync(); layer.appendChild(node);
+  }
+  if (!S.hasForms) { S.hasForms = true; renderProps(); toast('📝 Formulaire remplissable détecté : clique dans les champs bleus pour les remplir.', 4500); }
+}
+// Remplit les champs dans le document pdf-lib source ; renvoie les noms qui n'ont pas pu l'être
+function applyForms(libDoc, src) {
+  const vals = S.forms[src]; const failed = new Set();
+  if (!vals || !Object.keys(vals).length) return failed;
+  let form; try { form = libDoc.getForm(); } catch (e) { Object.keys(vals).forEach(n => failed.add(n)); return failed; }
+  try { form.deleteXFA(); } catch (e) { }
+  const helv = faceOf({ font: 'helv' });
+  for (const [name, v] of Object.entries(vals)) {
+    try {
+      const f = form.getField(name);
+      if (f instanceof PDFTextField) {
+        let t = sanitize(String(v ?? ''), helv); const ml = f.getMaxLength(); if (ml) t = t.slice(0, ml);
+        if (f.isMultiline()) { const da = f.acroField.getDefaultAppearance?.() || ''; const m = da.match(/([\d.]+)\s+Tf/); if (!m || +m[1] === 0 || +m[1] > 16) f.setFontSize(10); }
+        f.setText(t || undefined);
+      }
+      else if (f instanceof PDFCheckBox) { v && v !== 'Off' ? f.check() : f.uncheck(); }
+      else if (f instanceof PDFRadioGroup) {
+        if (!v || v === 'Off') f.clear();
+        else {
+          const opts = f.getOptions(); const ws = f.acroField.getWidgets();
+          const idx = ws.findIndex(w => { const on = w.getOnValue(); return on && (on.decodeText?.() === v || String(on) === '/' + v); });
+          f.select(idx >= 0 && opts[idx] !== undefined ? opts[idx] : opts.includes(v) ? v : (() => { throw new Error('option ' + v); })());
+        }
+      }
+      else if (f instanceof PDFDropdown || f instanceof PDFOptionList) { if (!v) f.clear(); else { try { f.select(v); } catch (e) { const a = findAnnOpt(src, name, v); if (a) f.select(a); else throw e; } } }
+      else failed.add(name);
+    } catch (e) { console.warn('Champ', name, e); failed.add(name); }
+  }
+  try { form.updateFieldAppearances(); } catch (e) { console.warn(e); }
+  return failed;
+}
+function findAnnOpt(src, name, v) {
+  for (const [k, p] of annCache) { if (!k.startsWith(src + ':') || !p.value) continue; for (const a of p.value) if (a.fieldName === name) { const o = (a.options || []).find(o => o.exportValue === v); if (o) return o.displayValue; } }
+  return null;
+}
+function registerFields(out, page, seen) {
+  const annots = page.node.Annots(); if (!annots) return;
+  const acro = out.getForm().acroForm;
+  for (let i = 0; i < annots.size(); i++) {
+    let ref = annots.get(i); let d = out.context.lookup(ref);
+    if (!(d instanceof PDFDict) || String(d.get(PDFName.of('Subtype'))) !== '/Widget') continue;
+    let guard = 0; while (d.get(PDFName.of('Parent')) && guard++ < 30) { ref = d.get(PDFName.of('Parent')); d = out.context.lookup(ref); }
+    if (!(ref instanceof PDFRef) || seen.has(ref.toString())) continue;
+    seen.add(ref.toString()); acro.addField(ref);
+  }
+}
+// Secours : valeurs dessinées directement sur la page si un champ résiste à pdf-lib
+async function drawFailedFields(page, pg, failed, H, font) {
+  if (!failed?.size) return;
+  for (const a of await getWidgets(pg)) {
+    if (!failed.has(a.fieldName)) continue;
+    const r = widgetRect(pg, a); const v = formVal(pg.src, a);
+    if (a.fieldType === 'Btn') { if (v === onValue(a)) page.drawText(a.radioButton ? 'o' : 'X', { x: r.x + r.w * 0.2, y: H - r.y - r.h * 0.8, size: r.h * 0.8, font }); continue; }
+    const t = sanitize(String(v || ''), faceOf({ font: 'helv' })); if (!t) continue;
+    const fs = autoSize(a, r);
+    t.split('\n').forEach((ln, i) => page.drawText(ln, { x: r.x + 2, y: H - r.y - (a.multiLine ? fs * (i + 1) : (r.h + fs * 0.7) / 2), size: fs, font }));
+  }
+}
+
 /* ------------------------------------------------------------------ export PDF */
 async function buildPdf() {
   if (S.editing) finishEdit();
   const out = await PDFDocument.create();
-  const libDocs = {}, fonts = {}, imgs = {};
+  const libDocs = {}, fonts = {}, imgs = {}, failedBySrc = {}, seenFields = new Set();
+  let formCopied = false;
   out.registerFontkit(fontkit);
   const font = async (face) => fonts[face.key] || (fonts[face.key] = face.std ? await out.embedFont(StandardFonts[face.std]) : await out.embedFont(face.bytes, { subset: face.subset }));
   for (const pg of S.pages) {
     let page;
     if (pg.src == null) page = out.addPage([pg.view[2] - pg.view[0], pg.view[3] - pg.view[1]]);
     else {
-      if (!libDocs[pg.src]) libDocs[pg.src] = await PDFDocument.load(S.sources[pg.src].bytes, { ignoreEncryption: true, updateMetadata: false });
-      const [cp] = await out.copyPages(libDocs[pg.src], [pg.idx]); page = out.addPage(cp);
+      if (!libDocs[pg.src]) {
+        const ld = libDocs[pg.src] = await PDFDocument.load(S.sources[pg.src].bytes, { ignoreEncryption: true, updateMetadata: false });
+        failedBySrc[pg.src] = applyForms(ld, pg.src);
+        if (S.flatten) { try { ld.getForm().flatten(); } catch (e) { console.warn('Aplatissement', e); } }
+      }
+      const ld = libDocs[pg.src];
+      const [cp] = await out.copyPages(ld, [pg.idx]); page = out.addPage(cp);
+      if (!S.flatten) {
+        try {
+          registerFields(out, page, seenFields);
+          if (seenFields.size && !formCopied) {
+            const sd = ld.catalog.lookup(PDFName.of('AcroForm'));
+            if (sd instanceof PDFDict) {
+              const cop = PDFObjectCopier.for(ld.context, out.context); const od = out.getForm().acroForm.dict;
+              for (const k of ['DR', 'DA', 'Q']) { const v = sd.get(PDFName.of(k)); if (v) od.set(PDFName.of(k), cop.copy(v)); }
+            }
+            formCopied = true;
+          }
+        } catch (e) { console.warn('Champs', e); }
+      }
     }
     const tr = totalRot(pg); page.setRotation(degrees(tr));
-    if (!pg.objects.length) continue;
+    const failed = pg.src != null ? failedBySrc[pg.src] : null;
+    if (!pg.objects.length && !failed?.size) continue;
     const vp = vpTransform(pg.view, tr); const H = vp.h;
     const M = mul(inv(vp.t), [1, 0, 0, -1, 0, H]); // espace « affichage » (origine en bas à gauche) -> espace PDF
     page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...M));
@@ -1103,15 +1326,20 @@ async function buildPdf() {
         const b = bbox(o);
         if (o.bg) page.drawRectangle({ x: b.x, y: H - b.y - b.h, width: b.w, height: b.h, color: hex2rgb(o.bg) });
         if (o.border) page.drawRectangle({ x: b.x + o.borderW / 2, y: H - b.y - b.h + o.borderW / 2, width: b.w - o.borderW, height: b.h - o.borderW, borderColor: hex2rgb(o.border), borderWidth: o.borderW });
-        const face = faceOf(o); const f = await font(face);
         const L = o.lh * o.size, off = baseOff(o), avail = o.w - 2 * o.pad;
-        layoutText(o).forEach((ln, i) => {
-          if (!ln) return; const s = sanitize(ln, face); const w = f.widthOfTextAtSize(s, o.size);
-          const dx = o.align === 'center' ? (avail - w) / 2 : o.align === 'right' ? avail - w : 0;
-          page.drawText(s, { x: o.x + o.pad + dx, y: H - (o.y + o.pad + i * L + off), size: o.size, font: f, color: hex2rgb(o.color) });
-        });
+        const lines = layoutText(o);
+        for (let i = 0; i < lines.length; i++) {
+          const ln = lines[i]; if (!ln) continue; const w = textW(ln, o);
+          let x = o.x + o.pad + (o.align === 'center' ? (avail - w) / 2 : o.align === 'right' ? avail - w : 0);
+          for (const r of runs(ln, o)) {
+            const t = sanitize(r.t, r.face); if (!t) continue; const f = await font(r.face);
+            page.drawText(t, { x, y: H - (o.y + o.pad + i * L + off), size: o.size, font: f, color: hex2rgb(o.color) });
+            x += r.face.pdf.widthOfTextAtSize(t, o.size);
+          }
+        }
       }
     }
+    if (failed?.size) await drawFailedFields(page, pg, failed, H, await font(faceOf({ font: 'helv' })));
     page.pushOperators(popGraphicsState());
   }
   out.setProducer('PlumePDF'); out.setModificationDate(new Date());
@@ -1246,8 +1474,44 @@ function bind() {
   window.addEventListener('resize', () => { clearTimeout(bind._r); bind._r = setTimeout(updateCurrentFromScroll, 150); });
 }
 
+
+/* ------------------------------------------------------------------ téléphone, installation, partage */
+const isMobile = () => window.matchMedia('(max-width: 860px)').matches;
+function bindMobile() {
+  const body = document.body;
+  $('#btnPages').onclick = () => { body.classList.toggle('show-pages'); body.classList.remove('show-props'); };
+  $('#btnProps').onclick = () => { body.classList.toggle('show-props'); body.classList.remove('show-pages'); };
+  $('#propsClose').onclick = () => body.classList.remove('show-props');
+  $('#scrim').onclick = () => body.classList.remove('show-pages', 'show-props');
+  // installation (Android / Chrome / Edge)
+  let deferred = null;
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferred = e; $('#btnInstall').hidden = false; });
+  window.addEventListener('appinstalled', () => { $('#btnInstall').hidden = true; toast('✔ PlumePDF est installée'); });
+  $('#btnInstall').onclick = async () => { if (!deferred) return; deferred.prompt(); await deferred.userChoice; deferred = null; $('#btnInstall').hidden = true; };
+  // partage (mail, WhatsApp, Drive… sur téléphone)
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [new File([new Uint8Array(1)], 'a.pdf', { type: 'application/pdf' })] })) {
+      $('#btnShare').hidden = false;
+      $('#btnShare').onclick = async () => {
+        try {
+          toast('Préparation…', 8000);
+          const bytes = await buildPdf(); const file = new File([bytes], outName(), { type: 'application/pdf' });
+          await navigator.share({ files: [file], title: outName() }); toast('✔ Partagé', 1500); setDirty(false);
+        } catch (e) { if (e.name !== 'AbortError') toast('Partage impossible : ' + e.message, 5000); else toast('Partage annulé', 1200); }
+      };
+    }
+  } catch (e) { }
+  // PDF ouvert depuis l'explorateur avec l'appli installée (ordinateur)
+  if ('launchQueue' in window) window.launchQueue.setConsumer(async (p) => { const h = p.files?.[0]; if (!h) return; const f = await h.getFile(); openBytes(new Uint8Array(await f.arrayBuffer()), f.name, h); });
+  // rotation de l'écran : réajuster la largeur
+  let lastW = window.innerWidth;
+  window.addEventListener('resize', () => { if (Math.abs(window.innerWidth - lastW) > 60 && isMobile() && S.pages.length) { lastW = window.innerWidth; fitWidth(); } });
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
+  if (/iphone|ipad/i.test(navigator.userAgent) && !navigator.standalone) setTimeout(() => toast('Pour installer : bouton Partager de Safari → « Sur l’écran d’accueil »', 6000), 1500);
+}
+
 await initFonts();
-bind(); renderProps(); updateTitle();
+bind(); bindMobile(); renderProps(); updateTitle();
 // ouverture via ?file=URL (pratique pour tester)
 const qf = new URLSearchParams(location.search).get('file');
 if (qf) { try { const r = await fetch(qf); await openBytes(new Uint8Array(await r.arrayBuffer()), qf.split('/').pop()); } catch (e) { toast('Impossible de charger ' + qf); } }

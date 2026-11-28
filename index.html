@@ -2,7 +2,12 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#292524">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>PlumePDF — éditeur PDF</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23c2410c'/><path d='M9 23l3-9 9-6-4 10z' fill='white'/></svg>">
 <link rel="stylesheet" href="style.css">
@@ -11,10 +16,12 @@
 </head>
 <body>
 <header id="topbar">
+  <button id="btnPages" class="mob" title="Pages">☰</button>
   <div class="brand">Plume<span>PDF</span></div>
   <div class="group">
-    <button id="btnOpen" title="Ouvrir (Ctrl+O)">📂 Ouvrir</button>
-    <button id="btnSave" title="Enregistrer (Ctrl+S)" disabled>💾 Enregistrer</button>
+    <button id="btnOpen" title="Ouvrir (Ctrl+O)">📂 <span class="lbl">Ouvrir</span></button>
+    <button id="btnSave" title="Enregistrer (Ctrl+S)" disabled>💾 <span class="lbl">Enregistrer</span></button>
+    <button id="btnShare" title="Partager le PDF (mail, WhatsApp…)" hidden disabled>📤 <span class="lbl">Partager</span></button>
     <button id="btnSaveAs" title="Enregistrer sous… (Ctrl+Maj+S)" disabled>Enregistrer sous…</button>
   </div>
   <div class="group">
@@ -30,6 +37,8 @@
   <div class="group"><span id="pageLabel">–</span></div>
   <div class="spacer"></div>
   <span id="fileLabel"></span>
+  <button id="btnInstall" title="Installer l’application" hidden>📲 <span class="lbl">Installer</span></button>
+  <button id="btnProps" class="mob" title="Réglages de l’objet">⚙</button>
   <button id="btnHelp" title="Aide et raccourcis">?</button>
 </header>
 
@@ -72,7 +81,8 @@
     </div>
     <div id="pages"></div>
   </section>
-  <aside id="props"><div id="propsInner"></div></aside>
+  <aside id="props"><button id="propsClose" class="mob" title="Fermer">✕</button><div id="propsInner"></div></aside>
+  <div id="scrim"></div>
 </main>
 
 <div id="toast"></div>
