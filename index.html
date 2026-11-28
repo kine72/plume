@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlumePDF — éditeur PDF</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23c2410c'/><path d='M9 23l3-9 9-6-4 10z' fill='white'/></svg>">
+<link rel="stylesheet" href="style.css">
+<script src="lib/pdf-lib.min.js"></script>
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">Plume<span>PDF</span></div>
+  <div class="group">
+    <button id="btnOpen" title="Ouvrir (Ctrl+O)">📂 Ouvrir</button>
+    <button id="btnSave" title="Enregistrer (Ctrl+S)" disabled>💾 Enregistrer</button>
+    <button id="btnSaveAs" title="Enregistrer sous… (Ctrl+Maj+S)" disabled>Enregistrer sous…</button>
+  </div>
+  <div class="group">
+    <button id="btnUndo" title="Annuler (Ctrl+Z)" disabled>↶</button>
+    <button id="btnRedo" title="Rétablir (Ctrl+Y)" disabled>↷</button>
+  </div>
+  <div class="group">
+    <button id="btnZoomOut" title="Zoom arrière (Ctrl+molette)">−</button>
+    <span id="zoomLabel">125 %</span>
+    <button id="btnZoomIn" title="Zoom avant">+</button>
+    <button id="btnFit" title="Ajuster à la largeur">↔</button>
+  </div>
+  <div class="group"><span id="pageLabel">–</span></div>
+  <div class="spacer"></div>
+  <span id="fileLabel"></span>
+  <button id="btnHelp" title="Aide et raccourcis">?</button>
+</header>
+
+<nav id="toolbar">
+  <button data-tool="select" class="active" title="Sélection / déplacement (V)"><b>⬚</b><small>Sélection</small></button>
+  <button data-tool="edittext" title="Modifier le texte existant du PDF (E)"><b>✎</b><small>Modifier texte</small></button>
+  <button data-tool="text" title="Ajouter une zone de texte (T)"><b>T</b><small>Zone texte</small></button>
+  <hr>
+  <button data-tool="highlight" title="Surligner (H)"><b class="hl">ab</b><small>Surligner</small></button>
+  <button data-tool="underline" title="Souligner (U)"><b><u>ab</u></b><small>Souligner</small></button>
+  <button data-tool="strike" title="Barrer (K)"><b><s>ab</s></b><small>Barrer</small></button>
+  <hr>
+  <button data-tool="rect" title="Rectangle (R)"><b>▭</b><small>Rectangle</small></button>
+  <button data-tool="ellipse" title="Ellipse (O)"><b>◯</b><small>Ellipse</small></button>
+  <button data-tool="line" title="Ligne (L)"><b>╱</b><small>Ligne</small></button>
+  <button data-tool="arrow" title="Flèche (A)"><b>➚</b><small>Flèche</small></button>
+  <button data-tool="ink" title="Crayon (P)"><b>✐</b><small>Crayon</small></button>
+  <hr>
+  <button data-tool="cover" title="Cache : masquer une zone (W)"><b>▨</b><small>Cache</small></button>
+  <button data-action="image" title="Insérer une image"><b>🖼</b><small>Image</small></button>
+  <button data-action="signature" title="Signature"><b>✍</b><small>Signature</small></button>
+</nav>
+
+<main id="main">
+  <aside id="sidebar">
+    <div class="side-actions">
+      <button id="btnBlank" title="Insérer une page blanche après la page courante" disabled>+ Page blanche</button>
+      <button id="btnInsertPdf" title="Insérer un autre PDF après la page courante" disabled>+ Insérer PDF</button>
+    </div>
+    <div id="thumbs"></div>
+  </aside>
+  <section id="viewer">
+    <div id="welcome">
+      <div class="welcome-card">
+        <h1>Plume<span>PDF</span></h1>
+        <p>Glisse un PDF ici ou</p>
+        <button id="btnOpen2" class="primary">Ouvrir un PDF</button>
+        <p class="muted">Tout se passe dans ton navigateur : le fichier n'est envoyé nulle part.</p>
+      </div>
+    </div>
+    <div id="pages"></div>
+  </section>
+  <aside id="props"><div id="propsInner"></div></aside>
+</main>
+
+<div id="toast"></div>
+<input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
+<input type="file" id="insertInput" accept="application/pdf,.pdf" hidden>
+<input type="file" id="imageInput" accept="image/*" hidden>
+
+<dialog id="sigDialog">
+  <h3>Signature</h3>
+  <div id="sigSaved"></div>
+  <p class="muted">Dessine ta signature :</p>
+  <canvas id="sigPad" width="560" height="200"></canvas>
+  <div class="row">
+    <label>Couleur <input type="color" id="sigColor" value="#0d2a6b"></label>
+    <button id="sigClear">Effacer</button>
+    <label><input type="checkbox" id="sigRemember" checked> Mémoriser sur ce PC</label>
+    <span class="spacer"></span>
+    <button id="sigCancel">Annuler</button>
+    <button id="sigOk" class="primary">Insérer</button>
+  </div>
+</dialog>
+
+<dialog id="helpDialog">
+  <h3>Mode d'emploi</h3>
+  <div class="help">
+    <p><b>Modifier texte (E)</b> : les blocs de texte du PDF s'entourent de pointillés. Clic = tout le bloc, <kbd>Alt</kbd>+clic = une seule ligne. Le bloc devient une zone de texte que tu peux modifier, déplacer, redimensionner ou supprimer. Sélectionne un bloc puis <kbd>Suppr</kbd> pour l'effacer directement.</p>
+    <p><b>Zone texte (T)</b> : clic pour écrire, ou glisser pour définir la largeur. Double-clic sur une zone pour la modifier.</p>
+    <p><b>Surligner / Souligner / Barrer</b> : glisse sur le texte comme une sélection. Sur un scan sans texte, ça trace un rectangle ou un trait.</p>
+    <p><b>Pages</b> : glisse les miniatures pour réordonner, boutons ⟲ ⟳ 🗑 sous chaque miniature. Glisse un PDF sur la colonne des miniatures pour l'insérer.</p>
+    <p><b>Images</b> : bouton Image, glisser-déposer sur une page ou <kbd>Ctrl</kbd>+<kbd>V</kbd> d'une capture d'écran.</p>
+    <table>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Annuler / rétablir</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Enregistrer (écrase le fichier ouvert sous Chrome/Edge)</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>V</kbd> / <kbd>D</kbd></td><td>Copier / coller / dupliquer l'objet</td></tr>
+      <tr><td><kbd>Suppr</kbd></td><td>Supprimer l'objet sélectionné</td></tr>
+      <tr><td>Flèches (+<kbd>Maj</kbd>)</td><td>Déplacer de 1 pt (10 pt)</td></tr>
+      <tr><td><kbd>Échap</kbd></td><td>Revenir à l'outil Sélection</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+molette</td><td>Zoom</td></tr>
+    </table>
+    <p class="muted">⚠ Un « cache » ou un texte modifié masque visuellement l'ancien contenu, mais celui-ci reste présent dans le fichier (copier-coller possible). Pour caviarder un document confidentiel, imprime-le en PDF ensuite.</p>
+  </div>
+  <div class="row"><span class="spacer"></span><button id="helpClose" class="primary">Fermer</button></div>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
