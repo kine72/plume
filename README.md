@@ -19,7 +19,7 @@
 Astuce : dans Chrome/Edge, menu ⋮ → *Caster, enregistrer et partager → Installer la page en tant qu'application* pour l'avoir comme un logiciel.
 
 ## Limites connues
-- Le texte modifié est réécrit en Helvetica, Times ou Courier : la police d'origine du PDF n'est pas réutilisable (elle est souvent intégrée partiellement).
+- Police : l'appli cherche la police du PDF parmi celles installées sur le PC (Chrome/Edge, autorisation « Polices » demandée au premier usage) et l'intègre au fichier. Si elle n'est pas installée, charger son fichier .ttf/.otf dans le panneau, sinon Helvetica/Times/Courier. Les polices en collection .ttc (ex. Cambria) ne sont pas intégrables.
 - Le texte d'origine est masqué, pas effacé du fichier : ne pas s'en servir pour caviarder un document confidentiel.
 - Caractères hors alphabet latin (→, ≥, emoji…) remplacés par un équivalent simple.
 

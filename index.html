@@ -7,6 +7,7 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23c2410c'/><path d='M9 23l3-9 9-6-4 10z' fill='white'/></svg>">
 <link rel="stylesheet" href="style.css">
 <script src="lib/pdf-lib.min.js"></script>
+<script src="lib/fontkit.umd.min.js"></script>
 </head>
 <body>
 <header id="topbar">
@@ -78,6 +79,7 @@
 <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
 <input type="file" id="insertInput" accept="application/pdf,.pdf" hidden>
 <input type="file" id="imageInput" accept="image/*" hidden>
+<input type="file" id="fontInput" accept=".ttf,.otf,font/ttf,font/otf" multiple hidden>
 
 <dialog id="sigDialog">
   <h3>Signature</h3>

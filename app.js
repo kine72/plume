@@ -40,12 +40,13 @@ const TOOL_NAMES = { select: 'Sélection', edittext: 'Modifier texte', text: 'Zo
 const DRAW_TOOLS = ['highlight', 'underline', 'strike', 'rect', 'ellipse', 'line', 'arrow', 'ink', 'cover'];
 
 /* ------------------------------------------------------------------ polices */
+const fontkit = window.fontkit;
 const FONT_CSS = {
   helv: 'Arial, Helvetica, "Liberation Sans", sans-serif',
   times: '"Times New Roman", Times, "Liberation Serif", serif',
   cour: '"Courier New", Courier, "Liberation Mono", monospace',
 };
-const FONT_LABEL = { helv: 'Helvetica / Arial', times: 'Times', cour: 'Courier' };
+const FONT_LABEL = { helv: 'Helvetica / Arial (standard)', times: 'Times (standard)', cour: 'Courier (standard)' };
 const FONT_METRICS = { helv: [0.905, 0.212], times: [0.891, 0.216], cour: [0.833, 0.300] };
 function stdFontName(o) {
   const b = o.bold, i = o.italic;
@@ -54,28 +55,105 @@ function stdFontName(o) {
   return b && i ? 'HelveticaBoldOblique' : b ? 'HelveticaBold' : i ? 'HelveticaOblique' : 'Helvetica';
 }
 const METRIC_FONTS = {}, CHARSETS = {};
+let metricDoc = null;
 async function initFonts() {
-  const d = await PDFDocument.create();
+  metricDoc = await PDFDocument.create(); metricDoc.registerFontkit(fontkit);
   for (const k of Object.keys(StandardFonts)) {
-    const f = await d.embedFont(StandardFonts[k]);
-    METRIC_FONTS[k] = f;
-    CHARSETS[k] = new Set(f.getCharacterSet());
+    const f = await metricDoc.embedFont(StandardFonts[k]);
+    METRIC_FONTS[k] = f; CHARSETS[k] = new Set(f.getCharacterSet());
   }
 }
-const CHAR_MAP = { '\t': '    ', ' ': ' ', ' ': ' ', ' ': ' ', ' ': ' ', '​': '', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬀ': 'ff', 'ﬃ': 'ffi', 'ﬄ': 'ffl', '→': '->', '←': '<-', '⇒': '=>', '≥': '>=', '≤': '<=', '≠': '!=', '✓': 'v', '✔': 'v', '−': '-', '‐': '-', '‑': '-', ' ': ' ' };
-function sanitize(text, fontName) {
-  const cs = CHARSETS[fontName];
-  let out = '';
+// Familles de polices « réelles » (PC ou fichier chargé) : id -> {name, faces:{r,b,i,bi:{local|bytes}}, loaded:{}}
+const FAMILIES = {};
+let LOCAL_STATE = 'none'; // none | ok | denied | unsupported
+const whichOf = (o) => (o.bold ? 'b' : '') + (o.italic ? 'i' : '') || 'r';
+function faceOf(o) {
+  if (FAMILIES[o.font]) {
+    const fam = FAMILIES[o.font]; const w = whichOf(o);
+    const rec = fam.loaded[w] || (!fam.faces[w] && fam.loaded.r);
+    if (rec) return rec;
+    return faceOf({ ...o, font: fam.fallback || 'helv' }); // pas encore chargée
+  }
+  const fam = FONT_CSS[o.font] ? o.font : 'helv'; const key = stdFontName({ ...o, font: fam });
+  return { key, std: key, pdf: METRIC_FONTS[key], charset: CHARSETS[key], css: FONT_CSS[fam], weight: o.bold ? 700 : 400, style: o.italic ? 'italic' : 'normal', asc: FONT_METRICS[fam][0], desc: FONT_METRICS[fam][1] };
+}
+async function loadLocalFonts() {
+  if (LOCAL_STATE === 'ok') return true;
+  if (!window.queryLocalFonts) { LOCAL_STATE = 'unsupported'; return false; }
+  try {
+    const list = await window.queryLocalFonts();
+    if (!list.length) { LOCAL_STATE = 'denied'; return false; }
+    for (const f of list) addFace(f.family, f.style + ' ' + f.postscriptName, { local: f, ps: f.postscriptName, style: f.style });
+    LOCAL_STATE = 'ok'; return true;
+  } catch (e) { console.warn(e); LOCAL_STATE = 'denied'; return false; }
+}
+function addFace(family, styleText, data, prefix = 'sys:') {
+  const id = prefix + family; const s = styleText.toLowerCase();
+  const bold = /bold|gras|black|heavy/.test(s) && !/semi|demi|light/.test(s);
+  const italic = /italic|oblique|italique|kursiv/.test(s);
+  if (!bold && !italic && /condensed|narrow|light|thin|medium|semi|demi|black/.test(s)) return; // variantes exotiques ignorées
+  const w = (bold ? 'b' : '') + (italic ? 'i' : '') || 'r';
+  const fam = FAMILIES[id] || (FAMILIES[id] = { id, name: family, faces: {}, loaded: {} });
+  const cur = fam.faces[w];
+  if (!cur || (w === 'r' && /^(regular|normal|standard|roman|book)$/i.test(data.style || ''))) fam.faces[w] = data;
+}
+async function loadFace(famId, w) {
+  const fam = FAMILIES[famId]; if (!fam) return null;
+  if (!fam.faces[w]) w = 'r';
+  if (fam.loaded[w]) return fam.loaded[w];
+  const data = fam.faces[w]; if (!data) return null;
+  const bytes = data.bytes || new Uint8Array(await (await data.local.blob()).arrayBuffer());
+  const tag = String.fromCharCode(...bytes.slice(0, 4));
+  if (tag === 'ttcf') throw new Error(`« ${fam.name} » est une collection de polices (.ttc), non intégrable`);
+  const pdf = await metricDoc.embedFont(bytes, { subset: false });
+  const cssName = 'PF_' + uid();
+  const ff = new FontFace(cssName, bytes); await ff.load(); document.fonts.add(ff);
+  const ctx = document.createElement('canvas').getContext('2d'); ctx.font = `100px "${cssName}"`;
+  const m = ctx.measureText('Hg');
+  const rec = { key: famId + ':' + w, pdf, charset: new Set(pdf.getCharacterSet()), css: `"${cssName}", ${FONT_CSS.helv}`, weight: 400, style: 'normal', asc: (m.fontBoundingBoxAscent || 90) / 100, desc: (m.fontBoundingBoxDescent || 21) / 100, bytes, subset: tag !== 'OTTO' };
+  fam.loaded[w] = rec; return rec;
+}
+async function ensureFont(o) {
+  if (!FAMILIES[o.font]) return true;
+  try { await loadFace(o.font, whichOf(o)); return true; }
+  catch (e) { console.warn(e); toast('⚠ ' + e.message + ' : police standard utilisée à la place.', 5000); o.font = FAMILIES[o.font].fallback || 'helv'; return false; }
+}
+async function loadFontFiles(files) {
+  let last = null;
+  for (const file of files) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const fk = fontkit.create(bytes);
+      if (!fk.familyName) throw new Error('fichier non reconnu');
+      addFace(fk.familyName, (fk.subfamilyName || '') + ' ' + (fk.postscriptName || ''), { bytes, style: fk.subfamilyName }, 'file:');
+      last = 'file:' + fk.familyName;
+    } catch (e) { toast(`Police « ${file.name} » illisible : ${e.message}`, 5000); }
+  }
+  return last;
+}
+const normName = (n) => n.toLowerCase().replace(/[^a-z0-9]/g, '');
+function matchFamily(pdfFontName) {
+  let base = (pdfFontName || '').replace(/^[A-Z]{6}\+/, '').split(/[-,]/)[0];
+  base = base.replace(/(PSMT|PS|MT|Bold|Italic|Oblique|Regular|Roman)+$/g, '');
+  const n = normName(base); if (n.length < 3) return null;
+  const fams = Object.values(FAMILIES);
+  let f = fams.find(f => normName(f.name) === n);
+  if (!f) f = fams.find(f => { const fn = normName(f.name); return fn.length >= 4 && (n.startsWith(fn) || fn.startsWith(n)); });
+  return f ? f.id : null;
+}
+const CHAR_MAP = { '\t': '    ', ' ': ' ', ' ': ' ', ' ': ' ', ' ': ' ', '​': '', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬀ': 'ff', 'ﬃ': 'ffi', 'ﬄ': 'ffl', '→': '->', '←': '<-', '⇒': '=>', '≥': '>=', '≤': '<=', '≠': '!=', '✓': 'v', '✔': 'v', '−': '-', '‐': '-', '‑': '-', ' ': ' ', ' ': ' ' };
+function sanitize(text, face) {
+  const cs = face.charset; let out = '';
   for (const ch of text) {
     if (ch === '\n') { out += ch; continue; }
     if (cs.has(ch.codePointAt(0))) { out += ch; continue; }
-    if (CHAR_MAP[ch] !== undefined) { out += CHAR_MAP[ch]; continue; }
+    if (CHAR_MAP[ch] !== undefined) { const m = [...CHAR_MAP[ch]].every(c => cs.has(c.codePointAt(0))) ? CHAR_MAP[ch] : ''; out += m || (CHAR_MAP[ch] === '' ? '' : '?'); continue; }
     const n = ch.normalize('NFKD').replace(/[̀-ͯ]/g, '');
     out += (n && [...n].every(c => cs.has(c.codePointAt(0)))) ? n : '?';
   }
   return out;
 }
-const textW = (s, o) => METRIC_FONTS[stdFontName(o)].widthOfTextAtSize(sanitize(s, stdFontName(o)), o.size);
+const textW = (s, o) => { const f = faceOf(o); return f.pdf.widthOfTextAtSize(sanitize(s, f), o.size); };
 
 // Découpe en lignes avec les métriques exactes de la police PDF (= rendu exporté)
 function layoutText(o) {
@@ -89,7 +167,6 @@ function layoutText(o) {
       const test = line + t;
       if (textW(test, o) <= avail + 0.01 || line === '') {
         if (line === '' && textW(t, o) > avail && t.trim()) {
-          // mot trop long : coupe caractère par caractère
           let chunk = '';
           for (const ch of t) {
             if (textW(chunk + ch, o) > avail && chunk) { out.push(chunk); chunk = ch; } else chunk += ch;
@@ -105,8 +182,9 @@ function layoutText(o) {
   }
   return out;
 }
-const baseOff = (o) => { const [a, d] = FONT_METRICS[o.font] || FONT_METRICS.helv; const L = o.lh * o.size; return (L - (a + d) * o.size) / 2 + a * o.size; };
+const baseOff = (o) => { const f = faceOf(o); const L = o.lh * o.size; return (L - (f.asc + f.desc) * o.size) / 2 + f.asc * o.size; };
 function textAutoH(o) { return layoutText(o).length * o.lh * o.size + 2 * o.pad; }
+function fontLabel(id) { return FONT_LABEL[id] || FAMILIES[id]?.name || id; }
 
 /* ------------------------------------------------------------------ géométrie */
 function vpTransform(view, rotation, scale = 1) {
@@ -213,8 +291,7 @@ async function insertPdf(bytes, name, at) {
 
 /* ------------------------------------------------------------------ texte existant (pdf.js) */
 const textCache = new Map();
-async function getText(pg) {
-  if (pg.src == null) return { lines: [], blocks: [] };
+async function getRaw(pg) {
   const key = `${pg.src}:${pg.idx}:${totalRot(pg)}`;
   if (textCache.has(key)) return textCache.get(key);
   const page = await S.sources[pg.src].pdf.getPage(pg.idx + 1);
@@ -229,6 +306,42 @@ async function getText(pg) {
     const scaleX = Math.hypot(V[0], V[1]);
     items.push({ str: it.str, x1: m[4], x2: m[4] + it.width * scaleX, y: m[5], fs, fontName: it.fontName, family: tc.styles[it.fontName]?.fontFamily || 'sans-serif' });
   }
+  const raw = { items, page, layouts: {} };
+  textCache.set(key, raw); return raw;
+}
+// Un texte est « caché » s'il n'apparaît pas sur le rendu (recouvert par un cache d'une édition précédente, blanc sur blanc…)
+function canvasReady(pg) { const e = canvasCache.get(pg.id); return e && !e.task && e.done ? e : null; }
+function isVisible(entry, pg, it) {
+  const c = entry.canvas, sc = c.width / pageSize(pg).w;
+  const x = Math.max(0, Math.floor(it.x1 * sc)), y = Math.max(0, Math.floor((it.y - it.fs * 0.7) * sc));
+  const w = Math.min(c.width - x, Math.ceil((it.x2 - it.x1) * sc)), h = Math.min(c.height - y, Math.ceil(it.fs * 0.75 * sc));
+  if (w < 2 || h < 2) return true;
+  let d; try { d = c.getContext('2d', { willReadFrequently: true }).getImageData(x, y, w, h).data; } catch (e) { return true; }
+  const counts = new Map();
+  for (let k = 0; k < d.length; k += 4) { const key = (d[k] >> 4) << 8 | (d[k + 1] >> 4) << 4 | (d[k + 2] >> 4); counts.set(key, (counts.get(key) || 0) + 1); }
+  const top = [...counts.entries()].sort((p, q) => q[1] - p[1])[0][0];
+  const bq = [(top >> 8 & 15) * 16 + 8, (top >> 4 & 15) * 16 + 8, (top & 15) * 16 + 8];
+  let ink = 0;
+  for (let k = 0; k < d.length; k += 4) if (Math.abs(d[k] - bq[0]) + Math.abs(d[k + 1] - bq[1]) + Math.abs(d[k + 2] - bq[2]) > 90) ink++;
+  return ink / (w * h) > 0.02;
+}
+async function getText(pg) {
+  if (pg.src == null) return { lines: [], blocks: [] };
+  const raw = await getRaw(pg);
+  const entry = canvasReady(pg);
+  const lk = entry ? 'vis:' + entry.key : 'all';
+  if (raw.layouts[lk]) return raw.layouts[lk];
+  let items = (entry ? raw.items.filter(it => isVisible(entry, pg, it)) : raw.items).slice();
+  // texte recouvert par un texte dessiné APRÈS lui (ancienne version sous une modification) : ignoré
+  const box = (it) => [it.x1, it.y - it.fs * 0.8, it.x2, it.y + it.fs * 0.2];
+  items = items.filter((it, i) => {
+    const a = box(it);
+    return !items.some((o, j) => {
+      if (j <= i) return false; const b = box(o);
+      const ih = Math.min(a[3], b[3]) - Math.max(a[1], b[1]); const iw = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+      return ih > 0.5 * Math.min(a[3] - a[1], b[3] - b[1]) && iw > 0.3 * Math.min(a[2] - a[0], b[2] - b[0]);
+    });
+  });
   items.sort((a, b) => (Math.abs(a.y - b.y) < Math.min(a.fs, b.fs) * 0.4 ? a.x1 - b.x1 : a.y - b.y));
   // lignes / segments
   const lines = [];
@@ -254,8 +367,8 @@ async function getText(pg) {
     if (b) { b.lines.push(l); b.x1 = Math.min(b.x1, l.x1); b.x2 = Math.max(b.x2, l.x2); b.bottom = l.bottom; }
     else blocks.push({ lines: [l], x1: l.x1, x2: l.x2, top: l.top, bottom: l.bottom, fs: l.fs, fontName: l.fontName, family: l.family });
   }
-  const res = { lines, blocks, page };
-  textCache.set(key, res);
+  const res = { lines, blocks, page: raw.page };
+  raw.layouts[lk] = res;
   return res;
 }
 function fontInfo(page, fontName, family) {
@@ -263,15 +376,27 @@ function fontInfo(page, fontName, family) {
   try {
     if (page.commonObjs.has(fontName)) {
       const f = page.commonObjs.get(fontName);
-      name = f.name || '';
+      name = f.name || f.fallbackName || '';
       bold = !!(f.bold || f.black); italic = !!f.italic; serif = serif || !!f.isSerifFont; mono = mono || !!f.isMonospace;
     }
   } catch (e) { /* police pas encore chargée */ }
-  if (/bold|black|heavy|semibold|demi/i.test(name)) bold = true;
-  if (/italic|oblique/i.test(name)) italic = true;
-  if (/times|garamond|georgia|cambria|serif|book|minion/i.test(name) && !/sans/i.test(name)) serif = true;
-  if (/courier|mono|consol/i.test(name)) mono = true;
-  return { font: mono ? 'cour' : serif ? 'times' : 'helv', bold, italic };
+  const clean = name.replace(/^[A-Z]{6}\+/, '');
+  if (/bold|black|heavy/i.test(clean) && !/semibold|demibold/i.test(clean)) bold = true;
+  if (/italic|oblique/i.test(clean)) italic = true;
+  let font = mono ? 'cour' : serif ? 'times' : 'helv';
+  if (/^(helvetica|arial)/i.test(clean)) font = 'helv';
+  else if (/^times/i.test(clean)) font = 'times';
+  else if (/^courier/i.test(clean)) font = 'cour';
+  return { font, bold, italic, pdfName: clean };
+}
+// Cherche la police du PDF parmi celles du PC (ou chargées) ; renvoie l'id de famille ou la police standard la plus proche
+async function resolveFont(fi) {
+  if (/^(helvetica|times|courier)/i.test(fi.pdfName)) return fi.font;
+  if (LOCAL_STATE === 'none') await loadLocalFonts();
+  const id = fi.pdfName ? matchFamily(fi.pdfName) : null;
+  if (!id) return fi.font;
+  FAMILIES[id].fallback = fi.font;
+  try { await loadFace(id, whichOf(fi)); return id; } catch (e) { console.warn(e); return fi.font; }
 }
 function sampleColors(pg, r) {
   const res = { bg: '#ffffff', fg: '#000000' };
@@ -307,12 +432,18 @@ async function convertBlock(pi, block, lines, startEditing = true) {
   const { page } = await getText(pg);
   const first = lines[0];
   const fi = fontInfo(page, first.fontName, first.family);
+  const resolved = await resolveFont(fi);
+  const fontMsg = !fi.pdfName ? '' : FAMILIES[resolved] ? `Police reconnue : ${FAMILIES[resolved].name}`
+    : LOCAL_STATE === 'denied' ? `Police « ${fi.pdfName} » : accès aux polices du PC refusé → ${fontLabel(resolved)}`
+    : LOCAL_STATE === 'unsupported' ? `Police « ${fi.pdfName} » : ce navigateur ne lit pas les polices du PC (utilise Chrome ou Edge) → ${fontLabel(resolved)}`
+    : /^(helvetica|arial|times|courier)/i.test(fi.pdfName) ? '' : `Police « ${fi.pdfName} » absente de ce PC → ${fontLabel(resolved)} (tu peux charger le fichier de police dans le panneau)`;
+  if (fontMsg) toast(fontMsg, 4500);
   const cr = coverRectOf(lines);
   const col = sampleColors(pg, cr);
   const cover = { id: uid(), type: 'cover', x: cr.x, y: cr.y, w: cr.w, h: cr.h, color: col.bg };
   let lh = 1.2;
   if (lines.length > 1) lh = Math.min(3, Math.max(0.9, (lines[lines.length - 1].y - first.y) / (lines.length - 1) / first.fs));
-  const t = { id: uid(), type: 'text', ...clone(DEF.text), ...fi, size: Math.round(first.fs * 10) / 10, color: col.fg, lh, pad: 1, text: lines.map(l => l.text).join('\n'), x: 0, y: 0, w: 10, h: 0 };
+  const t = { id: uid(), type: 'text', ...clone(DEF.text), bold: fi.bold, italic: fi.italic, font: resolved, size: Math.round(first.fs * 10) / 10, color: col.fg, lh, pad: 1, text: lines.map(l => l.text).join('\n'), x: 0, y: 0, w: 10, h: 0 };
   const maxW = Math.max(...lines.map(l => textW(l.text, t)));
   t.x = Math.min(...lines.map(l => l.x1)) - t.pad;
   t.w = Math.max(cr.w, maxW) + 2 * t.pad + 1;
@@ -376,8 +507,10 @@ async function renderPageCanvas(pi) {
   canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
   el.querySelector('canvas')?.remove(); el.insertBefore(canvas, el.firstChild);
   entry.task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
-  try { await entry.task.promise; } catch (e) { if (e.name !== 'RenderingCancelledException') console.error(e); }
-  entry.task = null;
+  let ok = true;
+  try { await entry.task.promise; } catch (e) { ok = false; if (e.name !== 'RenderingCancelledException') console.error(e); }
+  entry.task = null; entry.done = ok;
+  if (ok && S.tool === 'edittext') renderOverlay(pi);
 }
 function visiblePageIds() {
   const vr = $('#viewer').getBoundingClientRect(); const ids = new Set();
@@ -521,7 +654,8 @@ function objEl(o) {
   const b = bbox(o);
   if (o.type === 'text') {
     place(el, b.x, b.y, b.w, b.h);
-    Object.assign(el.style, { fontFamily: FONT_CSS[o.font], fontSize: o.size * z + 'px', lineHeight: o.lh * o.size * z + 'px', color: o.color, fontWeight: o.bold ? 700 : 400, fontStyle: o.italic ? 'italic' : 'normal', textAlign: o.align, padding: o.pad * z + 'px', background: o.bg || 'transparent', boxShadow: o.border ? `inset 0 0 0 ${o.borderW * z}px ${o.border}` : 'none' });
+    const fc = faceOf(o);
+    Object.assign(el.style, { fontFamily: fc.css, fontSize: o.size * z + 'px', lineHeight: o.lh * o.size * z + 'px', color: o.color, fontWeight: fc.weight, fontStyle: fc.style, fontSynthesis: 'none', textAlign: o.align, padding: o.pad * z + 'px', background: o.bg || 'transparent', boxShadow: o.border ? `inset 0 0 0 ${o.borderW * z}px ${o.border}` : 'none' });
     if (S.editing === o.id) {
       el.classList.add('editing'); el.style.height = 'auto'; el.style.minHeight = b.h * z + 'px';
       const ed = document.createElement('div'); ed.className = 'editor';
@@ -614,7 +748,7 @@ function finishEdit() {
 }
 
 /* ------------------------------------------------------------------ souris */
-let drag = null;
+let drag = null, lastClick = { id: null, t: 0 };
 function ptIn(e, pi) { const r = document.querySelector(`.overlay[data-pi="${pi}"]`).getBoundingClientRect(); return { x: (e.clientX - r.left) / S.zoom, y: (e.clientY - r.top) / S.zoom }; }
 function onPointerDown(e, pi) {
   if (e.button !== 0) return;
@@ -629,7 +763,9 @@ function onPointerDown(e, pi) {
   } else if (objNode && !DRAW_TOOLS.includes(S.tool)) {
     const o = pg.objects.find(o => o.id === objNode.dataset.id); if (!o) return;
     if (S.tool === 'text' && o.type === 'text') { startEdit(o.id); return; }
-    S.sel = o.id; drag = { mode: 'move', pi, start: pt, orig: clone(o), o, moved: false };
+    const now = Date.now(); const quick = lastClick.id === o.id && now - lastClick.t < 450; lastClick = { id: o.id, t: now };
+    drag = { mode: 'move', pi, start: pt, orig: clone(o), o, moved: false, wasSel: S.sel === o.id, quick };
+    S.sel = o.id;
     renderAllOverlays(); renderProps();
   } else if (S.tool === 'select' || S.tool === 'edittext') {
     if (S.sel) { S.sel = null; renderAllOverlays(); renderProps(); }
@@ -660,7 +796,12 @@ function onPointerMove(e) {
 async function onPointerUp(e) {
   window.removeEventListener('pointermove', onPointerMove);
   const d = drag; drag = null; if (!d) return;
-  if (d.mode === 'move') { if (d.moved) commit(); return; }
+  if (d.mode === 'move') {
+    if (d.moved) { commit(); return; }
+    // clic sans déplacement sur une zone de texte : on (re)passe en édition
+    if (d.o.type === 'text' && (d.wasSel || d.quick || S.tool === 'edittext')) startEdit(d.o.id);
+    return;
+  }
   if (d.mode === 'resize') { commit(); renderProps(); return; }
   document.querySelectorAll('.rubber,.rubber-svg').forEach(x => x.remove());
   const pg = S.pages[d.pi]; const a = d.start, b = d.cur;
@@ -812,11 +953,20 @@ function renderProps() {
   const num = (key, min, max, step) => { const i = document.createElement('input'); i.type = 'number'; i.min = min; i.max = max; i.step = step; i.value = +(+target[key]).toFixed(2); i.onchange = () => { const v = parseFloat(i.value); if (!isNaN(v)) apply(o => o[key] = Math.max(min, Math.min(max, v))); }; return i; };
   const range = (key) => { const i = document.createElement('input'); i.type = 'range'; i.min = 0.05; i.max = 1; i.step = 0.05; i.value = target[key] ?? 1; i.oninput = () => { target[key] = +i.value; if (f) renderOverlay(f.pi); }; i.onchange = () => apply(o => o[key] = +i.value); return i; };
   const seg = (key, opts) => { const s = document.createElement('div'); s.className = 'seg'; for (const [v, lab, tt] of opts) { const b = document.createElement('button'); b.innerHTML = lab; b.title = tt || ''; if (target[key] === v) b.classList.add('on'); b.onclick = () => { apply(o => o[key] = v); renderProps(); }; s.appendChild(b); } return s; };
-  const toggle = (key, lab, tt) => { const b = document.createElement('button'); b.innerHTML = lab; b.title = tt; if (target[key]) b.classList.add('on'); b.onclick = () => { apply(o => o[key] = !o[key]); renderProps(); }; return b; };
+  const toggle = (key, lab, tt) => { const b = document.createElement('button'); b.innerHTML = lab; b.title = tt; if (target[key]) b.classList.add('on'); b.onclick = async () => { await ensureFont({ ...target, [key]: !target[key] }); apply(o => o[key] = !o[key]); renderProps(); }; return b; };
 
   if (type === 'text') {
-    const sel = document.createElement('select'); for (const k of Object.keys(FONT_CSS)) { const op = new Option(FONT_LABEL[k], k); sel.add(op); } sel.value = target.font; sel.onchange = () => apply(o => o.font = sel.value);
+    const sel = document.createElement('select');
+    for (const k of Object.keys(FONT_CSS)) sel.add(new Option(FONT_LABEL[k], k));
+    const fams = Object.values(FAMILIES).sort((a, b) => a.name.localeCompare(b.name));
+    if (fams.length) { const g = document.createElement('optgroup'); g.label = 'Polices du PC / chargées'; fams.forEach(f => g.appendChild(new Option(f.name, f.id))); sel.appendChild(g); }
+    sel.value = target.font;
+    sel.onchange = async () => { const v = sel.value; const tmp = { ...target, font: v }; if (await ensureFont(tmp)) apply(o => o.font = tmp.font); renderProps(); };
     row('Police', sel);
+    const fb = document.createElement('div'); fb.className = 'seg';
+    if (LOCAL_STATE !== 'ok') { const b = document.createElement('button'); b.textContent = '🖥 Polices du PC'; b.title = 'Autoriser l’appli à lire les polices installées (Chrome/Edge)'; b.onclick = async () => { const ok = await loadLocalFonts(); toast(ok ? `${Object.keys(FAMILIES).length} polices disponibles` : LOCAL_STATE === 'unsupported' ? 'Ce navigateur ne permet pas de lire les polices du PC : utilise Chrome ou Edge.' : 'Accès refusé. Autorise « Polices » dans les paramètres du site (cadenas à gauche de l’adresse).', 5000); renderProps(); }; fb.appendChild(b); }
+    const ub = document.createElement('button'); ub.textContent = '📂 Fichier .ttf'; ub.title = 'Charger un fichier de police (.ttf ou .otf)'; ub.onclick = () => { $('#fontInput').onchange = async (e) => { const id = await loadFontFiles([...e.target.files]); e.target.value = ''; if (id) { const tmp = { ...target, font: id }; if (await ensureFont(tmp)) apply(o => o.font = tmp.font); toast('Police chargée : ' + FAMILIES[id].name); } renderProps(); }; $('#fontInput').click(); }; fb.appendChild(ub);
+    row('', fb);
     const st = document.createElement('div'); st.className = 'seg'; st.append(toggle('bold', '<b>G</b>', 'Gras'), toggle('italic', '<i>I</i>', 'Italique'));
     row('Taille', num('size', 4, 200, 0.5), st);
     row('Couleur', ...color('color'));
@@ -824,7 +974,7 @@ function renderProps() {
     row('Interligne', num('lh', 0.8, 4, 0.05));
     row('Fond', ...color('bg', true));
     row('Bordure', ...color('border', true), num('borderW', 0.25, 10, 0.25));
-    if (f) { const tip = document.createElement('div'); tip.className = 'tip'; tip.innerHTML = 'Double-clic pour modifier le texte. Tire les poignées gauche/droite pour changer la largeur.' + (target.coverId ? '<br><br>Texte issu du PDF : l’original est masqué par un cache (en dessous). Supprimer cette zone = supprimer le texte.' : '') + '<br><br>Polices disponibles : Helvetica/Arial, Times et Courier, celles que tout lecteur PDF sait afficher.'; box.appendChild(tip); }
+    if (f) { const tip = document.createElement('div'); tip.className = 'tip'; tip.innerHTML = 'Double-clic pour modifier le texte. Tire les poignées gauche/droite pour changer la largeur.' + (target.coverId ? '<br><br>Texte issu du PDF : l’original est masqué par un cache (en dessous). Supprimer cette zone = supprimer le texte.' : '') + '<br><br>La police du PDF est cherchée sur ton PC et intégrée au fichier. Si elle manque, charge son fichier .ttf.'; box.appendChild(tip); }
   } else if (type === 'cover') {
     row('Couleur', ...color('color'));
     if (f) { const b = document.createElement('button'); b.textContent = '🎯 Couleur du fond auto'; b.onclick = () => { const c = sampleColors(f.pg, { x: target.x, y: target.y, w: target.w, h: target.h }); apply(o => o.color = c.bg); renderProps(); }; row('', b); }
@@ -918,7 +1068,8 @@ async function buildPdf() {
   if (S.editing) finishEdit();
   const out = await PDFDocument.create();
   const libDocs = {}, fonts = {}, imgs = {};
-  const font = async (name) => fonts[name] || (fonts[name] = await out.embedFont(StandardFonts[name]));
+  out.registerFontkit(fontkit);
+  const font = async (face) => fonts[face.key] || (fonts[face.key] = face.std ? await out.embedFont(StandardFonts[face.std]) : await out.embedFont(face.bytes, { subset: face.subset }));
   for (const pg of S.pages) {
     let page;
     if (pg.src == null) page = out.addPage([pg.view[2] - pg.view[0], pg.view[3] - pg.view[1]]);
@@ -952,10 +1103,10 @@ async function buildPdf() {
         const b = bbox(o);
         if (o.bg) page.drawRectangle({ x: b.x, y: H - b.y - b.h, width: b.w, height: b.h, color: hex2rgb(o.bg) });
         if (o.border) page.drawRectangle({ x: b.x + o.borderW / 2, y: H - b.y - b.h + o.borderW / 2, width: b.w - o.borderW, height: b.h - o.borderW, borderColor: hex2rgb(o.border), borderWidth: o.borderW });
-        const fname = stdFontName(o); const f = await font(fname);
+        const face = faceOf(o); const f = await font(face);
         const L = o.lh * o.size, off = baseOff(o), avail = o.w - 2 * o.pad;
         layoutText(o).forEach((ln, i) => {
-          if (!ln) return; const s = sanitize(ln, fname); const w = f.widthOfTextAtSize(s, o.size);
+          if (!ln) return; const s = sanitize(ln, face); const w = f.widthOfTextAtSize(s, o.size);
           const dx = o.align === 'center' ? (avail - w) / 2 : o.align === 'right' ? avail - w : 0;
           page.drawText(s, { x: o.x + o.pad + dx, y: H - (o.y + o.pad + i * L + off), size: o.size, font: f, color: hex2rgb(o.color) });
         });
@@ -989,7 +1140,7 @@ async function save(asNew = false) {
     setDirty(false); toast('✔ Téléchargé : ' + outName());
   } catch (e) { console.error(e); toast('Échec de l’enregistrement : ' + e.message, 6000); }
 }
-window.__plume = { S, buildPdf, IMAGES, setTool, getText, convertBlock, openBytes, renderAllOverlays, commit, rotatePage, insertBlank, movePage, deletePage, findObj };
+window.__plume = { S, buildPdf, canvasReady, IMAGES, setTool, getText, convertBlock, openBytes, renderAllOverlays, commit, rotatePage, insertBlank, movePage, deletePage, findObj };
 
 /* ------------------------------------------------------------------ zoom */
 function setZoom(z, anchor) {
